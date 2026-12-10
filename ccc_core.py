@@ -16,17 +16,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 DEFAULT_REPO_URL = "https://github.com/Nobody173-ait/cyber-command-center.git"
 
 BASE = Path(__file__).resolve().parent
-PLUGINS_DIR = BASE / "plugins"
-REGISTRY_DIR = BASE / "registry"
-RECIPES_DIR = BASE / "recipes"
-DATA_DIR = BASE / "data"
+WORK_DIR = BASE if (BASE / "plugins").is_dir() else (Path.home() / ".cyber-command-center")
+PLUGINS_DIR = WORK_DIR / "plugins"
+REGISTRY_DIR = WORK_DIR / "registry"
+RECIPES_DIR = WORK_DIR / "recipes"
+DATA_DIR = WORK_DIR / "data"
 
-for _d in (PLUGINS_DIR, REGISTRY_DIR, RECIPES_DIR, DATA_DIR):
-    _d.mkdir(exist_ok=True)
+for _d in (WORK_DIR, PLUGINS_DIR, REGISTRY_DIR, RECIPES_DIR, DATA_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
 
 def valid_host(raw: str) -> str:
@@ -109,8 +110,47 @@ def _meta_summary(meta: dict[str, Any], path: Path, installed: bool) -> dict[str
     }
 
 
+_SEED_MARKER = DATA_DIR / ".seeded"
+
+
+def ensure_workspace_seeded() -> None:
+    """When installed via pip (non-editable, e.g. Termux/macOS), seed plugins/registry/recipes once."""
+    if WORK_DIR == BASE or _SEED_MARKER.exists():
+        return
+    if any(PLUGINS_DIR.glob("*.py")):
+        _SEED_MARKER.write_text("1", encoding="utf-8")
+        return
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return
+    tmp = DATA_DIR / "_seed_clone"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        res = subprocess.run(
+            [git_bin, "clone", "--depth", "1", DEFAULT_REPO_URL, str(tmp)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=60,
+        )
+        if res.returncode == 0:
+            for sub in ("plugins", "registry", "recipes"):
+                src_sub = tmp / sub
+                dst_sub = WORK_DIR / sub
+                if src_sub.is_dir():
+                    for f in src_sub.iterdir():
+                        if f.is_file() and not (dst_sub / f.name).exists():
+                            shutil.copy2(f, dst_sub / f.name)
+            _SEED_MARKER.write_text("1", encoding="utf-8")
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def discover_plugins() -> dict[str, dict[str, Any]]:
     """Return all installed plugins keyed by plugin ID."""
+    ensure_workspace_seeded()
     plugins: dict[str, dict[str, Any]] = {}
     for path in sorted(PLUGINS_DIR.glob("*.py")):
         if path.name.startswith("_"):

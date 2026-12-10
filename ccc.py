@@ -47,6 +47,7 @@ HELP_TEXT = f"""{BOLD}{CYAN}Cyber Command Center (CCC) v{VERSION}{RESET} — Mod
 
 การใช้งานหลักใน CMD:
   ccc page                              เปิดหน้า Dashboard สไตล์ Linux + เมนูโต้ตอบ
+  ccc guide                             คู่มือการใช้งานภาษาไทยแบบละเอียดพร้อมตัวอย่าง
   ccc version                           แสดงเวอร์ชันปัจจุบัน
   ccc update                            อัปเดตเวอร์ชันล่าสุดจาก GitHub
   ccc list                              แสดงปลั๊กอินที่ติดตั้งแล้ว
@@ -213,9 +214,55 @@ def cmd_info(args: list[str]) -> int:
     print("พารามิเตอร์:")
     if not meta["params"]:
         print("  (ไม่ต้องระบุพารามิเตอร์)")
+    example_parts = [f"ccc {meta['id']}"]
     for prm in meta["params"]:
-        req = "required" if prm.get("required") else f"default={prm.get('default')}"
+        req = "จำเป็น (required)" if prm.get("required") else f"ค่าเริ่มต้น={prm.get('default')}"
         print(f"  - {prm['name']} ({prm.get('type', 'str')}, {req}): {prm.get('help', '')}")
+        if prm["name"] == "target":
+            example_parts.append(str(prm.get("placeholder") or "example.com"))
+        elif prm.get("required"):
+            example_parts.append(f"{prm['name']}={prm.get('placeholder') or 'value'}")
+    print(f"\nตัวอย่างการใช้งาน:\n  {' '.join(example_parts)}")
+    return 0
+
+
+def cmd_guide() -> int:
+    print(f"""{BOLD}{CYAN}=== คู่มือการใช้งาน Cyber Command Center (CCC) v{VERSION} ==={RESET}
+
+{BOLD}1) การจัดการปลั๊กอิน (ต่อเลโก้){RESET}
+  - ดูปลั๊กอินที่ติดตั้งแล้ว:      ccc list
+  - ดูปลั๊กอินที่ดาวน์โหลดเพิ่มได้:  ccc catalog
+  - ติดตั้งปลั๊กอินจาก catalog:    ccc install dns_records
+  - ติดตั้งปลั๊กอินจาก GitHub:     ccc install Nobody173-ait/cyber-command-center
+  - ดูวิธีใช้ปลั๊กอินแบบละเอียด:   ccc info <ชื่อปลั๊กอิน>
+  - สร้างปลั๊กอินใหม่ของตัวเอง:     ccc new my_tool
+
+{BOLD}2) การรันปลั๊กอินใน CMD{RESET}
+  รูปแบบ: ccc <ชื่อปลั๊กอิน> <เป้าหมาย> [พารามิเตอร์=ค่า]
+  ตัวอย่าง:
+    ccc dns example.com
+    ccc dns_records example.com types=A,MX,TXT
+    ccc ports example.com ports=80,443,8080
+    ccc headers https://example.com
+    ccc sec_headers https://example.com
+    ccc url_trace http://example.com
+    ccc tls example.com
+    ccc subnet_calc 192.168.1.0/24
+    ccc jwt_decode eyJhbGciOi...
+    ccc pw_audit MySecretPass123!
+    ccc hash C:\\path\\to\\file.zip
+    ccc log_grep /var/log/auth.log
+
+{BOLD}3) การต่อเลโก้หลายตัวพร้อมกัน (Chain / Recipe){RESET}
+  ccc chain "dns target=example.com" "tls target={{{{prev.target}}}}" "headers target=https://{{{{prev.target}}}}"
+  ccc recipes
+  ccc recipe web_recon target=example.com
+
+{BOLD}4) หน้า Dashboard สไตล์ Linux และอัปเดตเวอร์ชัน{RESET}
+  ccc page       เปิดหน้าเมนูโต้ตอบ (ตรวจ LAN, ตรวจพอร์ตกล้องใน LAN, รันปลั๊กอิน)
+  ccc update     อัปเดตเวอร์ชันล่าสุดจาก GitHub
+  ccc web        เปิด Web GUI (ต้องติดตั้งเสริม: pip install "cyber-command-center[web]")
+""")
     return 0
 
 
@@ -526,7 +573,13 @@ def cmd_page() -> int:
 
 
 def cmd_web() -> int:
-    import uvicorn
+    try:
+        import uvicorn  # type: ignore
+    except ImportError:
+        print(f"{YELLOW}โหมด Web GUI ต้องติดตั้งแพ็กเกจเสริมก่อน:{RESET}")
+        print('  pip install "cyber-command-center[web]"')
+        print("  หรือ: pip install fastapi uvicorn pydantic")
+        return 1
 
     print("Starting Cyber Command Center Web UI at http://127.0.0.1:8765")
     uvicorn.run("app:app", host="127.0.0.1", port=8765, app_dir=str(BASE))
@@ -547,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_update()
         if cmd == "page":
             return cmd_page()
+        if cmd == "guide":
+            return cmd_guide()
         if cmd == "stream":
             return cmd_stream(rest)
         if cmd == "list":

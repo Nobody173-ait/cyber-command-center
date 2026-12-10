@@ -29,7 +29,7 @@ if not TOKEN_FILE.exists():
     TOKEN_FILE.write_text(secrets.token_urlsafe(32), encoding="utf-8")
 TOKEN = TOKEN_FILE.read_text(encoding="utf-8").strip()
 
-app = FastAPI(title="Cyber Command Center", version="2.3.0")
+app = FastAPI(title="Cyber Command Center", version="2.4.0")
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
 
