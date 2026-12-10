@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cyber-command-center"
-version = "2.1.0"
+version = "2.2.0"
 description = "Modular CMD and Web plugin toolkit for defensive security and cyber labs"
 readme = "README.md"
 requires-python = ">=3.10"

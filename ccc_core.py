@@ -3,15 +3,21 @@ from __future__ import annotations
 import importlib.util
 import ipaddress
 import json
+import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+VERSION = "2.2.0"
+DEFAULT_REPO_URL = "https://github.com/Nobody173-ait/cyber-command-center.git"
 
 BASE = Path(__file__).resolve().parent
 PLUGINS_DIR = BASE / "plugins"
@@ -194,7 +200,13 @@ def _install_single_file(src_path: Path) -> dict[str, Any]:
     }
 
 
-def _install_from_git(repo_url: str) -> dict[str, Any]:
+def _install_from_git(
+    repo_url: str, progress_cb: Callable[[int, str], None] | None = None
+) -> dict[str, Any]:
+    def report(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
     git_bin = shutil.which("git")
     if not git_bin:
         raise RuntimeError("ไม่พบคำสั่ง git กรุณาติดตั้ง Git ในระบบก่อน")
@@ -203,6 +215,7 @@ def _install_from_git(repo_url: str) -> dict[str, Any]:
     if clone_dir.exists():
         shutil.rmtree(clone_dir, ignore_errors=True)
     try:
+        report(15, "กำลังเชื่อมต่อ GitHub/Git...")
         res = subprocess.run(
             [git_bin, "clone", "--depth", "1", clean_url, str(clone_dir)],
             capture_output=True,
@@ -213,26 +226,36 @@ def _install_from_git(repo_url: str) -> dict[str, Any]:
         if res.returncode != 0:
             raise RuntimeError(f"git clone ไม่สำเร็จ: {res.stderr or res.stdout}")
 
+        report(55, "กำลังตรวจสอบปลั๊กอิน...")
         search_dirs = [clone_dir / "plugins", clone_dir]
         candidates: list[Path] = []
+        seen_names: set[str] = set()
         for d in search_dirs:
             if d.is_dir():
-                candidates.extend(sorted(p for p in d.glob("*.py") if not p.name.startswith("_")))
+                for p in sorted(d.glob("*.py")):
+                    if not p.name.startswith("_") and p.name not in seen_names:
+                        seen_names.add(p.name)
+                        candidates.append(p)
 
         installed: list[dict[str, Any]] = []
-        for cand in candidates:
+        total = max(len(candidates), 1)
+        for idx, cand in enumerate(candidates, start=1):
+            pct = 55 + int((idx / total) * 40)
+            report(pct, f"ติดตั้ง {cand.stem}...")
             try:
                 installed.append(_install_single_file(cand))
             except Exception:
                 continue
         if not installed:
             raise ValueError("ไม่พบไฟล์ปลั๊กอินที่ถูกต้อง (ต้องมี PLUGIN_META และ run()) ใน Git repository")
+        report(100, "เสร็จสิ้น")
         if len(installed) == 1:
             return installed[0]
         return {
             "status": "installed",
+            "count": len(installed),
             "id": ", ".join(x["id"] for x in installed),
-            "name": f"{len(installed)} plugins from git",
+            "name": f"{len(installed)} plugins",
             "installed_dependencies": sorted({d for x in installed for d in x["installed_dependencies"]}),
             "plugins": installed,
         }
@@ -296,20 +319,27 @@ def run(params: dict) -> dict:
     return dest
 
 
-def install_plugin(source: str) -> dict[str, Any]:
+def install_plugin(
+    source: str, progress_cb: Callable[[int, str], None] | None = None
+) -> dict[str, Any]:
     """Install a plugin from registry, local .py path, http(s) URL, or GitHub/git repository."""
+    def report(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
     source = source.strip()
     if not source:
         raise ValueError("กรุณาระบุชื่อปลั๊กอิน, path, URL หรือ GitHub repo")
 
     source = _normalize_source(source)
     if source.startswith("git+") or source.endswith(".git"):
-        return _install_from_git(source)
+        return _install_from_git(source, progress_cb=progress_cb)
 
     temp_path: Path | None = None
     try:
+        report(25, "กำลังดึงไฟล์ปลั๊กอิน...")
         if source.startswith(("http://", "https://")):
-            req = urllib.request.Request(source, headers={"User-Agent": "CyberCommandCenter/2.0"})
+            req = urllib.request.Request(source, headers={"User-Agent": "CyberCommandCenter/2.2"})
             with urllib.request.urlopen(req, timeout=20) as resp:
                 code = resp.read().decode("utf-8")
             name = Path(urllib.parse.urlsplit(source).path).name or "remote_plugin.py"
@@ -326,7 +356,10 @@ def install_plugin(source: str) -> dict[str, Any]:
                 raise FileNotFoundError(f"ไม่พบปลั๊กอิน '{source}' ใน registry หรือ path")
             src_path = candidate
 
-        return _install_single_file(src_path)
+        report(70, "กำลังตรวจสอบและติดตั้ง...")
+        res = _install_single_file(src_path)
+        report(100, "เสร็จสิ้น")
+        return res
     finally:
         if temp_path and temp_path.exists():
             temp_path.unlink(missing_ok=True)
@@ -446,3 +479,207 @@ def list_recipes() -> list[dict[str, Any]]:
         except Exception:
             continue
     return recipes
+
+
+def update_ccc(
+    repo_url: str = DEFAULT_REPO_URL,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Update Cyber Command Center from GitHub."""
+    def report(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    old_version = VERSION
+    report(15, "กำลังตรวจสอบการอัปเดต...")
+
+    if (BASE / ".git").is_dir() and shutil.which("git"):
+        report(40, "กำลังดึงเวอร์ชันล่าสุดจาก GitHub...")
+        res = subprocess.run(
+            ["git", "-C", str(BASE), "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=60,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"git pull ไม่สำเร็จ: {res.stderr or res.stdout}")
+        report(75, "กำลังอัปเดตแพ็กเกจ Python...")
+        pip_res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-e", str(BASE), "--no-deps"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+        if pip_res.returncode != 0:
+            raise RuntimeError(f"pip update ไม่สำเร็จ: {pip_res.stderr or pip_res.stdout}")
+        git_msg = (res.stdout or "").strip()
+    else:
+        report(45, "กำลังอัปเดตผ่าน pip จาก GitHub...")
+        pip_res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", f"git+{repo_url}"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=120,
+        )
+        if pip_res.returncode != 0:
+            raise RuntimeError(f"pip upgrade ไม่สำเร็จ: {pip_res.stderr or pip_res.stdout}")
+        git_msg = "Upgraded via pip"
+
+    new_version = VERSION
+    pyproject = BASE / "pyproject.toml"
+    if pyproject.is_file():
+        m = re.search(r'version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"))
+        if m:
+            new_version = m.group(1)
+
+    report(100, "อัปเดตเสร็จสิ้น")
+    return {
+        "status": "updated",
+        "old_version": old_version,
+        "new_version": new_version,
+        "detail": git_msg,
+    }
+
+
+def get_local_ipv4() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("1.1.1.1", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def _get_local_lan_hosts() -> tuple[str, list[str]]:
+    local_ip = get_local_ipv4()
+    addr = ipaddress.ip_address(local_ip)
+    if addr.is_loopback or not addr.is_private:
+        return local_ip, [local_ip]
+    net = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+    return local_ip, [str(h) for h in net.hosts()]
+
+
+def _arp_table() -> dict[str, str]:
+    table: dict[str, str] = {}
+    out = run_cmd(["arp", "-a"], timeout=6).get("stdout", "")
+    for line in out.splitlines():
+        m = re.search(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F:-]{11,17})", line)
+        if m:
+            table[m.group(1)] = m.group(2)
+    return table
+
+
+def _resolve_ptr(ip: str) -> str:
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except Exception:
+        return ""
+
+
+def _guess_device_role(ports: list[int], hostname: str) -> str:
+    hl = hostname.lower()
+    if any(p in ports for p in (554, 8554, 8000)):
+        return "Camera / Media Stream"
+    if 3389 in ports:
+        return "Windows RDP Host"
+    if 445 in ports and 22 not in ports:
+        return "Windows / SMB Share"
+    if 22 in ports:
+        return "Linux / SSH Host"
+    if 80 in ports or 443 in ports or 8080 in ports:
+        return "Web / Router / IoT"
+    if "router" in hl or "gateway" in hl:
+        return "Router / Gateway"
+    return "Local Network Device"
+
+
+def scan_local_lan_neighbors(
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Discover reachable devices on the machine's own private /24 LAN."""
+    local_ip, hosts = _get_local_lan_hosts()
+    arp = _arp_table()
+    check_ports = [80, 443, 22, 445, 3389, 8080]
+
+    def probe(ip: str) -> dict[str, Any] | None:
+        open_ports: list[int] = []
+        for port in check_ports:
+            try:
+                with socket.create_connection((ip, port), timeout=0.25):
+                    open_ports.append(port)
+            except OSError:
+                pass
+        mac = arp.get(ip, "")
+        if not open_ports and not mac and ip != local_ip:
+            return None
+        name = _resolve_ptr(ip)
+        return {
+            "ip": ip,
+            "mac": mac or "-",
+            "hostname": name or "-",
+            "open_ports": open_ports,
+            "role": _guess_device_role(open_ports, name),
+        }
+
+    found: list[dict[str, Any]] = []
+    total = max(len(hosts), 1)
+    with ThreadPoolExecutor(max_workers=48) as pool:
+        for idx, item in enumerate(pool.map(probe, hosts), start=1):
+            if progress_cb and (idx % 12 == 0 or idx == total):
+                progress_cb(int((idx / total) * 100), f"สแกนวง LAN {idx}/{total}")
+            if item:
+                found.append(item)
+
+    return {"local_ip": local_ip, "subnet": f"{local_ip}/24", "devices": found}
+
+
+def audit_local_lan_cameras(
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Audit the user's own private /24 LAN for open camera/streaming ports (554, 8000, 8080, 8554)."""
+    local_ip, hosts = _get_local_lan_hosts()
+    cam_ports = [554, 8554, 8000, 8080, 80]
+
+    def probe_cam(ip: str) -> dict[str, Any] | None:
+        open_ports: list[int] = []
+        for port in cam_ports:
+            try:
+                with socket.create_connection((ip, port), timeout=0.25):
+                    open_ports.append(port)
+            except OSError:
+                pass
+        # Prioritize hosts with RTSP/camera ports, or HTTP hosts with camera-like hostname
+        rtsp_ports = [p for p in open_ports if p in (554, 8554, 8000, 8080)]
+        if not rtsp_ports:
+            return None
+        name = _resolve_ptr(ip)
+        if 554 in open_ports:
+            stream_url = f"rtsp://{ip}:554/"
+        elif 8554 in open_ports:
+            stream_url = f"rtsp://{ip}:8554/"
+        elif 8080 in open_ports:
+            stream_url = f"http://{ip}:8080/"
+        else:
+            stream_url = f"http://{ip}:{rtsp_ports[0]}/"
+        return {
+            "ip": ip,
+            "hostname": name or "-",
+            "open_ports": open_ports,
+            "stream_url": stream_url,
+        }
+
+    cameras: list[dict[str, Any]] = []
+    total = max(len(hosts), 1)
+    with ThreadPoolExecutor(max_workers=48) as pool:
+        for idx, item in enumerate(pool.map(probe_cam, hosts), start=1):
+            if progress_cb and (idx % 12 == 0 or idx == total):
+                progress_cb(int((idx / total) * 100), f"ตรวจพอร์ตกล้องใน LAN {idx}/{total}")
+            if item:
+                cameras.append(item)
+
+    return {"local_ip": local_ip, "subnet": f"{local_ip}/24", "cameras": cameras}

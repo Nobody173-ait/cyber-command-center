@@ -2,26 +2,53 @@
 from __future__ import annotations
 
 import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
 import sys
+import time
+import webbrowser
 from pathlib import Path
 
 from ccc_core import (
     BASE,
     RECIPES_DIR,
+    VERSION,
+    audit_local_lan_cameras,
     create_plugin_template,
     discover_plugins,
     execute_plugin,
+    get_local_ipv4,
     install_plugin,
     list_catalog,
     list_installed,
     list_recipes,
     run_chain,
+    scan_local_lan_neighbors,
     uninstall_plugin,
+    update_ccc,
 )
 
-HELP_TEXT = """Cyber Command Center (CCC) — Modular CMD Plugin Engine
+# Enable ANSI escape colors on Windows CMD/PowerShell
+if os.name == "nt":
+    os.system("")
+
+CYAN = "\033[96m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+RED = "\033[91m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+HELP_TEXT = f"""{BOLD}{CYAN}Cyber Command Center (CCC) v{VERSION}{RESET} — Modular CMD Plugin Engine
 
 การใช้งานหลักใน CMD:
+  ccc page                              เปิดหน้า Dashboard สไตล์ Linux + เมนูโต้ตอบ
+  ccc version                           แสดงเวอร์ชันปัจจุบัน
+  ccc update                            อัปเดตเวอร์ชันล่าสุดจาก GitHub
   ccc list                              แสดงปลั๊กอินที่ติดตั้งแล้ว
   ccc catalog                           แสดงปลั๊กอินที่ดาวน์โหลด/ติดตั้งเพิ่มได้
   ccc install <name|path|url|owner/repo> ดาวน์โหลด/ติดตั้งปลั๊กอินลง CMD
@@ -33,17 +60,22 @@ HELP_TEXT = """Cyber Command Center (CCC) — Modular CMD Plugin Engine
   ccc chain "<p1> k=v" "<p2> k=v"       รันหลายปลั๊กอินต่อกันแบบเลโก้
   ccc recipe <name> [k=v ...]           รันชุดเลโก้ (recipe) ที่บันทึกไว้
   ccc recipes                           แสดงรายการ recipe ทั้งหมด
+  ccc stream <rtsp/http_url>            เปิดดูสตรีมภาพสดในหน้าต่าง CMD
   ccc web                               เปิด Web GUI (http://127.0.0.1:8765)
-
-ตัวอย่าง:
-  ccc dns example.com
-  ccc ports example.com ports=80,443,8080
-  ccc install xss_probe
-  ccc install git https://github.com/OWNER/REPO
-  ccc install OWNER/REPO
-  ccc xss_probe http://127.0.0.1:5000 param=q
-  ccc recipe web_recon target=example.com
 """
+
+
+def _render_progress(pct: int, label: str = "") -> None:
+    pct = max(0, min(100, int(pct)))
+    width = 24
+    filled = int(width * pct / 100)
+    bar = "█" * filled + "░" * (width - filled)
+    short_label = (label[:36] + "...") if len(label) > 39 else label
+    sys.stdout.write(f"\r{CYAN}[{bar}] {pct:3d}%{RESET} {short_label:<40}")
+    sys.stdout.flush()
+    if pct >= 100:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
 
 
 def _parse_kv_args(args: list[str]) -> tuple[dict[str, str], bool]:
@@ -54,7 +86,7 @@ def _parse_kv_args(args: list[str]) -> tuple[dict[str, str], bool]:
     for arg in args:
         if arg == "--json":
             as_json = True
-        elif "=" in arg and not arg.startswith(("http://", "https://")):
+        elif "=" in arg and not arg.startswith(("http://", "https://", "rtsp://")):
             k, v = arg.split("=", 1)
             params[k.lstrip("-")] = v
         elif arg.startswith("--"):
@@ -69,10 +101,22 @@ def _parse_kv_args(args: list[str]) -> tuple[dict[str, str], bool]:
 
 
 def _print_result(data: object, as_json: bool = False) -> None:
-    if as_json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-        return
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_version() -> int:
+    print(f"Cyber Command Center v{VERSION}")
+    return 0
+
+
+def cmd_update() -> int:
+    try:
+        res = update_ccc(progress_cb=_render_progress)
+        print(f"{GREEN}[OK] อัปเดตสำเร็จ{RESET} (v{res['old_version']} -> v{res['new_version']}) — {res['detail']}")
+        return 0
+    except Exception as e:
+        print(f"\n{RED}[FAIL] อัปเดตไม่สำเร็จ:{RESET} {e}", file=sys.stderr)
+        return 1
 
 
 def cmd_list() -> int:
@@ -107,18 +151,29 @@ def cmd_install(args: list[str]) -> int:
             )
             return 1
         targets = [
-            t if (t.startswith("git+") or t.endswith(".git") or "/" in t and not t.startswith("http"))
+            t if (t.startswith("git+") or t.endswith(".git") or ("/" in t and not t.startswith("http")))
             else f"git+{t}"
             for t in args[1:]
         ]
     else:
         targets = args
 
+    ok_count = 0
     for src in targets:
-        res = install_plugin(src)
-        deps = f" (installed deps: {', '.join(res['installed_dependencies'])})" if res["installed_dependencies"] else ""
-        print(f"[OK] ติดตั้งปลั๊กอิน '{res['id']}' ({res['name']}) สำเร็จ{deps}")
-    return 0
+        try:
+            res = install_plugin(src, progress_cb=_render_progress)
+            count = res.get("count", 1)
+            ok_count += count
+            deps = (
+                f" (deps: {', '.join(res['installed_dependencies'])})"
+                if res.get("installed_dependencies")
+                else ""
+            )
+            print(f"{GREEN}[OK] ติดตั้งสำเร็จ{RESET} ({count} ปลั๊กอิน: {res['name']}){deps}")
+        except Exception as e:
+            print(f"\n{RED}[FAIL] ติดตั้ง '{src}' ไม่สำเร็จ:{RESET} {e}", file=sys.stderr)
+            return 1
+    return 0 if ok_count > 0 else 1
 
 
 def cmd_new(args: list[str]) -> int:
@@ -126,7 +181,7 @@ def cmd_new(args: list[str]) -> int:
         print("กรุณาระบุชื่อปลั๊กอิน เช่น: ccc new my_scanner", file=sys.stderr)
         return 1
     dest = create_plugin_template(args[0])
-    print(f"[OK] สร้างปลั๊กอินใหม่ที่ {dest}")
+    print(f"{GREEN}[OK] สร้างปลั๊กอินใหม่ที่{RESET} {dest}")
     print(f"ลองรันได้ทันทีด้วย: ccc {dest.stem} example.com")
     return 0
 
@@ -137,7 +192,7 @@ def cmd_uninstall(args: list[str]) -> int:
         return 1
     for pid in args:
         res = uninstall_plugin(pid)
-        print(f"[OK] ถอนการติดตั้ง '{res['id']}' แล้ว")
+        print(f"{GREEN}[OK] ถอนการติดตั้ง '{res['id']}' แล้ว{RESET}")
     return 0
 
 
@@ -216,6 +271,242 @@ def cmd_recipe(args: list[str]) -> int:
     return 0
 
 
+def _rgb_frame_to_ansi(rgb_bytes: bytes, w: int, h: int) -> str:
+    """Convert raw RGB24 bytes into colored half-block ANSI art for CMD."""
+    lines: list[str] = ["\033[H"]
+    stride = w * 3
+    for y in range(0, h - 1, 2):
+        row_top = y * stride
+        row_bot = (y + 1) * stride
+        parts: list[str] = []
+        for x in range(w):
+            i1 = row_top + x * 3
+            i2 = row_bot + x * 3
+            r1, g1, b1 = rgb_bytes[i1], rgb_bytes[i1 + 1], rgb_bytes[i1 + 2]
+            r2, g2, b2 = rgb_bytes[i2], rgb_bytes[i2 + 1], rgb_bytes[i2 + 2]
+            parts.append(f"\033[38;2;{r1};{g1};{b1};48;2;{r2};{g2};{b2}m▀")
+        lines.append("".join(parts) + RESET)
+    return "\n".join(lines)
+
+
+def cmd_stream(args: list[str]) -> int:
+    if not args:
+        print("กรุณาระบุ stream URL เช่น: ccc stream rtsp://192.168.1.50:554/", file=sys.stderr)
+        return 1
+    url = args[0]
+    print(f"{CYAN}Connecting to stream:{RESET} {url} (กด Ctrl+C เพื่อหยุด)")
+
+    # 1) Try OpenCV if installed
+    try:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(url)
+        if not cap.isOpened():
+            print(f"{RED}[FAIL] ไม่สามารถเปิดสตรีมได้:{RESET} {url}")
+            return 1
+        os.system("cls" if os.name == "nt" else "clear")
+        w, h = 80, 40
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    print(f"\n{YELLOW}Stream ended or disconnected.{RESET}")
+                    break
+                small = cv2.resize(frame, (w, h))
+                rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                sys.stdout.write(_rgb_frame_to_ansi(rgb.tobytes(), w, h))
+                sys.stdout.write(f"\n{DIM}LIVE: {url} (Ctrl+C to exit){RESET}")
+                sys.stdout.flush()
+                time.sleep(0.05)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            cap.release()
+        return 0
+    except ImportError:
+        pass
+
+    # 2) Try ffmpeg pipe if installed
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        w, h = 80, 40
+        frame_size = w * h * 3
+        proc = subprocess.Popen(
+            [
+                ffmpeg_bin,
+                "-loglevel",
+                "error",
+                "-i",
+                url,
+                "-vf",
+                f"scale={w}:{h}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        os.system("cls" if os.name == "nt" else "clear")
+        try:
+            assert proc.stdout is not None
+            while True:
+                raw = proc.stdout.read(frame_size)
+                if len(raw) < frame_size:
+                    err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                    print(f"\n{RED}[FAIL] สตรีมหยุดหรือเชื่อมต่อไม่ได้{RESET} {err}")
+                    break
+                sys.stdout.write(_rgb_frame_to_ansi(raw, w, h))
+                sys.stdout.write(f"\n{DIM}LIVE: {url} (Ctrl+C to exit){RESET}")
+                sys.stdout.flush()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            proc.terminate()
+        return 0
+
+    print(f"{YELLOW}ไม่พบ opencv-python (cv2) หรือ ffmpeg สำหรับถอดรหัสภาพสดใน CMD{RESET}")
+    print("ติดตั้งได้ด้วย: pip install opencv-python")
+    if url.startswith(("http://", "https://")):
+        print(f"กำลังเปิด {url} ในเบราว์เซอร์แทน...")
+        webbrowser.open(url)
+    return 1
+
+
+def _open_stream_window(url: str) -> None:
+    """Spawn a new CMD window running `ccc stream <url>`."""
+    if os.name == "nt":
+        subprocess.Popen(
+            ["cmd", "/c", "start", f"CCC Live Cam - {url}", "cmd", "/k", sys.executable, str(Path(__file__).resolve()), "stream", url],
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+    else:
+        print(f"Run in another terminal: ccc stream {url}")
+
+
+def _print_neofetch_banner() -> None:
+    os.system("cls" if os.name == "nt" else "clear")
+    plugins = list_installed()
+    local_ip = get_local_ipv4()
+    logo = [
+        f"     {CYAN}.,;:cccccccccccc:;,.     ",
+        f"   .;cccccccccccccccccccc;.   ",
+        f"  .:cccccccccccccccccccccc:.  ",
+        f" .;cccccccccc{BOLD}OWMKOOXMWd{RESET}{CYAN}cccc;. ",
+        f" .:cccccccccc{BOLD}KMMc{RESET}{CYAN};cc;{BOLD}xMMc{RESET}{CYAN}ccc:. ",
+        f" ,ccccccccccc{BOLD}MMM.{RESET}{CYAN};cc;;{BOLD}WW{RESET}{CYAN}:cccc, ",
+        f" :ccccccccccc{BOLD}MMM.{RESET}{CYAN}ccccccccccc: ",
+        f" :cccccc{BOLD}0MMKxdd:{RESET}{CYAN}ccccccccc; ",
+        f" cccccc{BOLD}XMO'{RESET}{CYAN};cccc;{BOLD}MMM.{RESET}{CYAN}ccccccc ",
+        f" cccccc{BOLD}MMo{RESET}{CYAN};ccccc;{BOLD}MMW.{RESET}{CYAN}ccccccc ",
+        f" :ccccc{BOLD}0MNc.ccc.xMMd{RESET}{CYAN}cccccc: ",
+        f"  cccccc{BOLD}dNMWXXXWM0{RESET}{CYAN}:cccccc  ",
+        f"   .:cccccccccccccccccc:.   ",
+        f"     ':cccccccccccccc:'     ",
+    ]
+    info = [
+        f"{BOLD}{GREEN}cyber@command-center{RESET}",
+        f"{DIM}------------------------{RESET}",
+        f"{CYAN}{BOLD}App:{RESET} Cyber Command Center v{VERSION}",
+        f"{CYAN}{BOLD}OS:{RESET} {platform.system()} {platform.release()} ({platform.machine()})",
+        f"{CYAN}{BOLD}Host:{RESET} {socket.gethostname()}",
+        f"{CYAN}{BOLD}Local IP:{RESET} {local_ip}",
+        f"{CYAN}{BOLD}Python:{RESET} {sys.version.split()[0]}",
+        f"{CYAN}{BOLD}Plugins:{RESET} {len(plugins)} installed",
+        f"{CYAN}{BOLD}Repo:{RESET} Nobody173-ait/cyber-command-center",
+        "",
+        "\033[40m   \033[41m   \033[42m   \033[43m   \033[44m   \033[45m   \033[46m   \033[47m   " + RESET,
+        "",
+        f"{YELLOW}{BOLD}เลือกโหมดการทำงาน:{RESET}",
+        f"  {GREEN}[1]{RESET} เช็ก IP รอบข้างในวง LAN ของคุณ (Local Neighbor Inspector)",
+        f"  {GREEN}[2]{RESET} เช็กกล้อง/สตรีมมิ่งในวง LAN & พิมพ์เลขเพื่อเปิดดูภาพสดใน CMD ใหม่",
+        f"  {GREEN}[3]{RESET} เลือกรันปลั๊กอินในระบบ",
+        f"  {GREEN}[4]{RESET} อัปเดตเวอร์ชัน (ccc update)",
+        f"  {GREEN}[0]{RESET} ออกจากหน้าต่างนี้",
+    ]
+    rows = max(len(logo), len(info))
+    for i in range(rows):
+        left = logo[i] if i < len(logo) else " " * 30
+        right = info[i] if i < len(info) else ""
+        print(f"{left}{RESET}   {right}")
+    print()
+
+
+def cmd_page() -> int:
+    while True:
+        _print_neofetch_banner()
+        try:
+            choice = input(f"{BOLD}{CYAN}ccc-page > {RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+
+        if choice == "0":
+            return 0
+        if choice == "1":
+            print(f"\n{CYAN}กำลังตรวจสอบ IP รอบข้างในวง LAN ของเครื่องคุณ...{RESET}")
+            res = scan_local_lan_neighbors(progress_cb=_render_progress)
+            devices = res["devices"]
+            print(f"\n{GREEN}พบอุปกรณ์ในวง {res['subnet']} จำนวน {len(devices)} รายการ:{RESET}")
+            for idx, d in enumerate(devices, start=1):
+                ports_str = ",".join(map(str, d["open_ports"])) if d["open_ports"] else "-"
+                print(
+                    f"  {BOLD}[{idx}]{RESET} {d['ip']:<15} | MAC: {d['mac']:<17} | "
+                    f"Ports: {ports_str:<16} | {d['role']} ({d['hostname']})"
+                )
+            input(f"\n{DIM}กด Enter เพื่อกลับหน้าหลัก...{RESET}")
+
+        elif choice == "2":
+            print(f"\n{CYAN}กำลังตรวจสอบอุปกรณ์กล้อง/สตรีมมิ่งในวง LAN ของคุณ (พอร์ต 554, 8000, 8080, 8554)...{RESET}")
+            res = audit_local_lan_cameras(progress_cb=_render_progress)
+            cams = res["cameras"]
+            if not cams:
+                print(f"\n{YELLOW}ไม่พบอุปกรณ์กล้องที่เปิดพอร์ตสตรีมมิ่งในวง {res['subnet']}{RESET}")
+                custom = input("หรือพิมพ์ URL สตรีมกล้องของคุณเอง (เช่น rtsp://192.168.1.50:554/) หรือ Enter เพื่อกลับ: ").strip()
+                if custom:
+                    _open_stream_window(custom)
+                    print(f"{GREEN}[OK] เปิดหน้าต่าง CMD แสดงภาพสดแล้ว{RESET}")
+                    time.sleep(1.2)
+            else:
+                print(f"\n{GREEN}พบอุปกรณ์ที่เปิดพอร์ตกล้อง/สตรีมมิ่ง {len(cams)} รายการ:{RESET}")
+                for idx, c in enumerate(cams, start=1):
+                    print(
+                        f"  {BOLD}[{idx}]{RESET} {c['ip']:<15} | Ports: {c['open_ports']} | "
+                        f"{c['stream_url']} ({c['hostname']})"
+                    )
+                sel = input("\nพิมพ์หมายเลขกล้องที่ต้องการดูภาพสดในหน้าต่าง CMD ใหม่ (หรือ Enter เพื่อกลับ): ").strip()
+                if sel.isdigit() and 1 <= int(sel) <= len(cams):
+                    target_url = cams[int(sel) - 1]["stream_url"]
+                    _open_stream_window(target_url)
+                    print(f"{GREEN}[OK] เด้งหน้าต่าง CMD สำหรับ {target_url} แล้ว{RESET}")
+                    time.sleep(1.2)
+
+        elif choice == "3":
+            plugins = list_installed()
+            print()
+            for idx, p in enumerate(plugins, start=1):
+                print(f"  {BOLD}[{idx}]{RESET} {p['id']:<16} — {p['name']}")
+            sel = input("\nพิมพ์หมายเลขหรือชื่อปลั๊กอิน: ").strip()
+            pid = plugins[int(sel) - 1]["id"] if sel.isdigit() and 1 <= int(sel) <= len(plugins) else sel
+            if pid in discover_plugins():
+                target = input("ใส่ target (ถ้าไม่ต้องใส่ให้กด Enter): ").strip()
+                try:
+                    out = execute_plugin(pid, {"target": target} if target else {})
+                    print(json.dumps(out, ensure_ascii=False, indent=2))
+                except Exception as e:
+                    print(f"{RED}[FAIL] {e}{RESET}")
+            else:
+                print(f"{RED}ไม่พบปลั๊กอิน '{sel}'{RESET}")
+            input(f"\n{DIM}กด Enter เพื่อกลับหน้าหลัก...{RESET}")
+
+        elif choice == "4":
+            print()
+            cmd_update()
+            input(f"\n{DIM}กด Enter เพื่อกลับหน้าหลัก...{RESET}")
+
+
 def cmd_web() -> int:
     import uvicorn
 
@@ -232,6 +523,14 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd, rest = argv[0], argv[1:]
     try:
+        if cmd in ("version", "--version", "-v"):
+            return cmd_version()
+        if cmd == "update":
+            return cmd_update()
+        if cmd == "page":
+            return cmd_page()
+        if cmd == "stream":
+            return cmd_stream(rest)
         if cmd == "list":
             return cmd_list()
         if cmd == "catalog":
@@ -258,14 +557,13 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "web":
             return cmd_web()
 
-        # Shorthand: allow `ccc <plugin_id> [args...]`
         if cmd in discover_plugins():
             return cmd_run(cmd, rest)
 
-        print(f"ไม่พบคำสั่งหรือปลั๊กอิน '{cmd}' (ลองพิมพ์ 'ccc --help' หรือ 'ccc catalog')", file=sys.stderr)
+        print(f"ไม่พบคำสั่งหรือปลั๊กอิน '{cmd}' (ลองพิมพ์ 'ccc --help' หรือ 'ccc page')", file=sys.stderr)
         return 1
     except Exception as e:
-        print(f"[ERROR] {e}", file=sys.stderr)
+        print(f"{RED}[ERROR]{RESET} {e}", file=sys.stderr)
         return 1
 
 
