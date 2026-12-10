@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 DEFAULT_REPO_URL = "https://github.com/Nobody173-ait/cyber-command-center.git"
 
 BASE = Path(__file__).resolve().parent
@@ -566,9 +566,14 @@ def _get_local_lan_hosts() -> tuple[str, list[str]]:
 
 def _arp_table() -> dict[str, str]:
     table: dict[str, str] = {}
-    out = run_cmd(["arp", "-a"], timeout=6).get("stdout", "")
+    if shutil.which("arp"):
+        out = run_cmd(["arp", "-a"], timeout=6).get("stdout", "")
+    elif shutil.which("ip"):
+        out = run_cmd(["ip", "neigh"], timeout=6).get("stdout", "")
+    else:
+        out = ""
     for line in out.splitlines():
-        m = re.search(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F:-]{11,17})", line)
+        m = re.search(r"(\d+\.\d+\.\d+\.\d+)\s+.*?([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})", line)
         if m:
             table[m.group(1)] = m.group(2)
     return table

@@ -376,14 +376,29 @@ def cmd_stream(args: list[str]) -> int:
 
 
 def _open_stream_window(url: str) -> None:
-    """Spawn a new CMD window running `ccc stream <url>`."""
+    """Spawn a new terminal window running `ccc stream <url>` (Windows, macOS, Linux/Termux)."""
+    script = str(Path(__file__).resolve())
     if os.name == "nt":
         subprocess.Popen(
-            ["cmd", "/c", "start", f"CCC Live Cam - {url}", "cmd", "/k", sys.executable, str(Path(__file__).resolve()), "stream", url],
+            ["cmd", "/c", "start", f"CCC Live Cam - {url}", "cmd", "/k", sys.executable, script, "stream", url],
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
         )
+    elif sys.platform == "darwin":
+        cmd_str = f'"{sys.executable}" "{script}" stream "{url}"'
+        escaped = cmd_str.replace('"', '\\"')
+        subprocess.Popen(["osascript", "-e", f'tell application "Terminal" to do script "{escaped}"'])
+    elif "TERMUX_VERSION" in os.environ:
+        # Termux runs single-window unless inside tmux; run inline cleanly
+        cmd_stream([url])
     else:
-        print(f"Run in another terminal: ccc stream {url}")
+        for term in ("x-terminal-emulator", "gnome-terminal", "kitty", "xterm"):
+            if shutil.which(term):
+                if term == "gnome-terminal":
+                    subprocess.Popen([term, "--", sys.executable, script, "stream", url])
+                else:
+                    subprocess.Popen([term, "-e", sys.executable, script, "stream", url])
+                return
+        cmd_stream([url])
 
 
 def _print_neofetch_banner() -> None:
@@ -406,11 +421,14 @@ def _print_neofetch_banner() -> None:
         f"   .:cccccccccccccccccc:.   ",
         f"     ':cccccccccccccc:'     ",
     ]
+    os_label = "Android (Termux)" if "TERMUX_VERSION" in os.environ else (
+        "macOS" if sys.platform == "darwin" else f"{platform.system()} {platform.release()}"
+    )
     info = [
         f"{BOLD}{GREEN}cyber@command-center{RESET}",
         f"{DIM}------------------------{RESET}",
         f"{CYAN}{BOLD}App:{RESET} Cyber Command Center v{VERSION}",
-        f"{CYAN}{BOLD}OS:{RESET} {platform.system()} {platform.release()} ({platform.machine()})",
+        f"{CYAN}{BOLD}OS:{RESET} {os_label} ({platform.machine()})",
         f"{CYAN}{BOLD}Host:{RESET} {socket.gethostname()}",
         f"{CYAN}{BOLD}Local IP:{RESET} {local_ip}",
         f"{CYAN}{BOLD}Python:{RESET} {sys.version.split()[0]}",
