@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Cyber Command Center</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <aside>
+    <div class="brand"><b>◈ CYBER</b><small>COMMAND CENTER · LEGO CLI</small></div>
+    <p class="label">INSTALLED PLUGINS</p>
+    <nav id="nav"></nav>
+    <div class="foot"><i></i> MODULAR PLUGIN ENGINE</div>
+  </aside>
+  <main>
+    <header>
+      <div><small>SECURITY WORKSPACE / MODULAR PLUGIN EXECUTION</small><h1>Cyber Command Center</h1></div>
+      <span class="online">● ENGINE READY</span>
+    </header>
+    <section class="intro">
+      <div>
+        <small>ONE-CLICK &amp; CMD PLUGINS</small>
+        <h2>Plug-and-Play Security Blocks.</h2>
+        <p>ติดตั้งปลั๊กอินเพิ่มได้ทั้งจากหน้านี้และใน CMD (<code>ccc install &lt;plugin&gt;</code>) เพื่อต่อใช้งานแบบเลโก้</p>
+      </div>
+      <div class="chip">CMD · PLUGINS · LEGO</div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel form-panel">
+        <small class="eyebrow">SELECTED PLUGIN</small>
+        <h3 id="tool-title">Loading…</h3>
+        <p id="tool-desc">กำลังโหลดรายการปลั๊กอิน</p>
+        <div id="params-form"></div>
+        <button id="run" class="run">▶ EXECUTE PLUGIN</button>
+        <p class="hint">ใช้กับโดเมนและระบบที่คุณเป็นเจ้าของหรือได้รับอนุญาตให้ตรวจสอบเท่านั้น</p>
+      </section>
+
+      <section class="panel result-panel">
+        <div class="result-head">
+          <div><small class="eyebrow">EXECUTION OUTPUT</small><h3>Result Console</h3></div>
+          <button id="copy">COPY</button>
+        </div>
+        <pre id="result"><span class="dim">Awaiting plugin execution…</span></pre>
+      </section>
+    </div>
+
+    <div class="bottom">
+      <section class="panel">
+        <small class="eyebrow">PLUGIN STORE / CATALOG</small>
+        <div id="catalog-list">Loading…</div>
+      </section>
+      <section class="panel">
+        <small class="eyebrow">ENVIRONMENT &amp; CMD</small>
+        <div id="environment">Loading…</div>
+      </section>
+    </div>
+
+    <div class="bottom" style="grid-template-columns: 1fr;">
+      <section class="warning">
+        <b>⚠ Safe-use notice</b>
+        <p>เครื่องมือนี้ออกแบบสำหรับการตรวจสอบระบบที่ได้รับอนุญาตและ Cyber Lab เท่านั้น ห้ามใช้โจมตีระบบภายนอกโดยไม่ได้รับอนุญาต</p>
+      </section>
+    </div>
+    <footer>CYBER COMMAND CENTER <span>LOCAL-FIRST · CMD + WEB</span></footer>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

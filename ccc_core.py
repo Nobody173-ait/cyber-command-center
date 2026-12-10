@@ -1,0 +1,448 @@
+from __future__ import annotations
+
+import importlib.util
+import ipaddress
+import json
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+BASE = Path(__file__).resolve().parent
+PLUGINS_DIR = BASE / "plugins"
+REGISTRY_DIR = BASE / "registry"
+RECIPES_DIR = BASE / "recipes"
+DATA_DIR = BASE / "data"
+
+for _d in (PLUGINS_DIR, REGISTRY_DIR, RECIPES_DIR, DATA_DIR):
+    _d.mkdir(exist_ok=True)
+
+
+def valid_host(raw: str) -> str:
+    """Validate and extract a hostname or IP address."""
+    raw = str(raw).strip()
+    if not raw or len(raw) > 253 or any(c in raw for c in " /\\@"):
+        raise ValueError("กรุณาระบุ hostname หรือ IP ที่ถูกต้อง")
+    parsed = urllib.parse.urlsplit(raw if "://" in raw else "//" + raw)
+    host = parsed.hostname
+    if not host:
+        raise ValueError("ไม่พบ hostname")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pattern = (
+            r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)"
+            r"(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*"
+        )
+        if not re.fullmatch(pattern, host):
+            raise ValueError("รูปแบบ hostname ไม่ถูกต้อง")
+    return host
+
+
+def valid_http_url(raw: str) -> str:
+    """Validate an HTTP/HTTPS URL, defaulting to https:// when no scheme is provided."""
+    raw = str(raw).strip()
+    if not raw:
+        raise ValueError("กรุณาระบุ URL")
+    url = raw if "://" in raw else "https://" + raw
+    p = urllib.parse.urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ValueError("รองรับเฉพาะ HTTP/HTTPS URL")
+    return url
+
+
+def run_cmd(args: list[str], timeout: int = 15) -> dict[str, Any]:
+    """Run a local OS command safely without shell=True."""
+    try:
+        p = subprocess.run(
+            args, capture_output=True, text=True, errors="replace", timeout=timeout
+        )
+        return {
+            "exit_code": p.returncode,
+            "stdout": p.stdout[:20000],
+            "stderr": p.stderr[:8000],
+        }
+    except FileNotFoundError:
+        return {"error": f"ไม่พบเครื่องมือ: {args[0]} (อาจยังไม่ได้ติดตั้ง)"}
+    except subprocess.TimeoutExpired:
+        return {"error": f"หมดเวลา ({timeout}s)"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _load_module_from_path(path: Path, prefix: str = "ccc_plugin"):
+    mod_name = f"{prefix}_{path.stem}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    if not spec or not spec.loader:
+        raise ImportError(f"Cannot load plugin from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    meta = getattr(mod, "PLUGIN_META", None)
+    run_fn = getattr(mod, "run", None)
+    if not isinstance(meta, dict) or not callable(run_fn):
+        raise ValueError(f"Invalid plugin format in {path.name}: missing PLUGIN_META or run()")
+    return mod
+
+
+def _meta_summary(meta: dict[str, Any], path: Path, installed: bool) -> dict[str, Any]:
+    return {
+        "id": meta.get("id", path.stem),
+        "name": meta.get("name", path.stem),
+        "category": meta.get("category", "general"),
+        "description": meta.get("description", ""),
+        "version": meta.get("version", "1.0.0"),
+        "requires": meta.get("requires", []),
+        "params": meta.get("params", []),
+        "installed": installed,
+        "file": path.name,
+    }
+
+
+def discover_plugins() -> dict[str, dict[str, Any]]:
+    """Return all installed plugins keyed by plugin ID."""
+    plugins: dict[str, dict[str, Any]] = {}
+    for path in sorted(PLUGINS_DIR.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        try:
+            mod = _load_module_from_path(path, "ccc_installed")
+            meta = mod.PLUGIN_META
+            pid = meta.get("id", path.stem)
+            plugins[pid] = {
+                "meta": _meta_summary(meta, path, installed=True),
+                "module": mod,
+                "path": path,
+            }
+        except Exception as e:
+            plugins[path.stem] = {
+                "meta": {
+                    "id": path.stem,
+                    "name": path.stem,
+                    "category": "error",
+                    "description": f"Load error: {e}",
+                    "version": "0.0.0",
+                    "requires": [],
+                    "params": [],
+                    "installed": True,
+                    "file": path.name,
+                },
+                "module": None,
+                "path": path,
+                "error": str(e),
+            }
+    return plugins
+
+
+def list_installed() -> list[dict[str, Any]]:
+    return [entry["meta"] for entry in discover_plugins().values()]
+
+
+def list_catalog() -> list[dict[str, Any]]:
+    """List plugins available in the local registry along with install status."""
+    installed_ids = set(discover_plugins().keys())
+    items: list[dict[str, Any]] = []
+    for path in sorted(REGISTRY_DIR.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        try:
+            mod = _load_module_from_path(path, "ccc_registry")
+            meta = mod.PLUGIN_META
+            pid = meta.get("id", path.stem)
+            items.append(_meta_summary(meta, path, installed=pid in installed_ids))
+        except Exception:
+            continue
+    return items
+
+
+def _ensure_dependencies(requires: list[str]) -> list[str]:
+    """Install missing pip dependencies declared by a plugin."""
+    installed_now: list[str] = []
+    for pkg in requires:
+        mod_guess = pkg.split("==")[0].split(">=")[0].split("<")[0].strip().replace("-", "_")
+        if importlib.util.find_spec(mod_guess) is None:
+            res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", pkg],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=120,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"ติดตั้ง dependency '{pkg}' ไม่สำเร็จ: {res.stderr or res.stdout}")
+            installed_now.append(pkg)
+    return installed_now
+
+
+def _install_single_file(src_path: Path) -> dict[str, Any]:
+    mod = _load_module_from_path(src_path, "ccc_verify")
+    meta = mod.PLUGIN_META
+    pid = re.sub(r"[^a-zA-Z0-9_-]", "_", meta.get("id", src_path.stem))
+    dest_path = PLUGINS_DIR / f"{pid}.py"
+    shutil.copy2(src_path, dest_path)
+    installed_deps = _ensure_dependencies(meta.get("requires", []))
+    return {
+        "status": "installed",
+        "id": pid,
+        "name": meta.get("name", pid),
+        "file": str(dest_path),
+        "installed_dependencies": installed_deps,
+    }
+
+
+def _install_from_git(repo_url: str) -> dict[str, Any]:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise RuntimeError("ไม่พบคำสั่ง git กรุณาติดตั้ง Git ในระบบก่อน")
+    clean_url = repo_url[4:] if repo_url.startswith("git+") else repo_url
+    clone_dir = DATA_DIR / "_tmp_git_clone"
+    if clone_dir.exists():
+        shutil.rmtree(clone_dir, ignore_errors=True)
+    try:
+        res = subprocess.run(
+            [git_bin, "clone", "--depth", "1", clean_url, str(clone_dir)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=60,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"git clone ไม่สำเร็จ: {res.stderr or res.stdout}")
+
+        search_dirs = [clone_dir / "plugins", clone_dir]
+        candidates: list[Path] = []
+        for d in search_dirs:
+            if d.is_dir():
+                candidates.extend(sorted(p for p in d.glob("*.py") if not p.name.startswith("_")))
+
+        installed: list[dict[str, Any]] = []
+        for cand in candidates:
+            try:
+                installed.append(_install_single_file(cand))
+            except Exception:
+                continue
+        if not installed:
+            raise ValueError("ไม่พบไฟล์ปลั๊กอินที่ถูกต้อง (ต้องมี PLUGIN_META และ run()) ใน Git repository")
+        if len(installed) == 1:
+            return installed[0]
+        return {
+            "status": "installed",
+            "id": ", ".join(x["id"] for x in installed),
+            "name": f"{len(installed)} plugins from git",
+            "installed_dependencies": sorted({d for x in installed for d in x["installed_dependencies"]}),
+            "plugins": installed,
+        }
+    finally:
+        shutil.rmtree(clone_dir, ignore_errors=True)
+
+
+def _normalize_source(source: str) -> str:
+    """Normalize GitHub URLs and owner/repo shorthand into a git or raw URL."""
+    s = source.strip()
+    if s.startswith("git+") or s.endswith(".git"):
+        return s
+
+    # GitHub blob URL to a .py file -> raw.githubusercontent.com
+    m_blob = re.fullmatch(
+        r"https?://github\.com/([^/]+)/([^/]+)/blob/([^/]+/.+\.py)", s
+    )
+    if m_blob:
+        owner, repo, rest = m_blob.groups()
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{rest}"
+
+    # GitHub repo URL without .git
+    m_repo = re.fullmatch(r"https?://github\.com/([^/]+)/([^/]+?)/?", s)
+    if m_repo:
+        owner, repo = m_repo.groups()
+        return f"git+https://github.com/{owner}/{repo}.git"
+
+    # GitHub shorthand: owner/repo (only if not an existing local file/dir)
+    if not Path(s).exists() and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", s):
+        return f"git+https://github.com/{s}.git"
+
+    return s
+
+
+def create_plugin_template(plugin_id: str) -> Path:
+    """Create a starter Lego plugin file in plugins/."""
+    pid = re.sub(r"[^a-zA-Z0-9_-]", "_", plugin_id.strip())
+    if not pid:
+        raise ValueError("กรุณาระบุชื่อปลั๊กอิน")
+    dest = PLUGINS_DIR / f"{pid}.py"
+    if dest.exists():
+        raise FileExistsError(f"มีปลั๊กอิน '{pid}' อยู่แล้วที่ {dest}")
+    template = f'''PLUGIN_META = {{
+    "id": "{pid}",
+    "name": "{pid.replace('_', ' ').title()}",
+    "category": "custom",
+    "version": "1.0.0",
+    "description": "Custom Lego plugin",
+    "requires": [],
+    "params": [
+        {{"name": "target", "type": "str", "required": True, "label": "TARGET", "placeholder": "example.com", "help": "เป้าหมาย"}}
+    ],
+}}
+
+
+def run(params: dict) -> dict:
+    target = params["target"]
+    return {{"target": target, "message": "Hello from {pid}!"}}
+'''
+    dest.write_text(template, encoding="utf-8")
+    return dest
+
+
+def install_plugin(source: str) -> dict[str, Any]:
+    """Install a plugin from registry, local .py path, http(s) URL, or GitHub/git repository."""
+    source = source.strip()
+    if not source:
+        raise ValueError("กรุณาระบุชื่อปลั๊กอิน, path, URL หรือ GitHub repo")
+
+    source = _normalize_source(source)
+    if source.startswith("git+") or source.endswith(".git"):
+        return _install_from_git(source)
+
+    temp_path: Path | None = None
+    try:
+        if source.startswith(("http://", "https://")):
+            req = urllib.request.Request(source, headers={"User-Agent": "CyberCommandCenter/2.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                code = resp.read().decode("utf-8")
+            name = Path(urllib.parse.urlsplit(source).path).name or "remote_plugin.py"
+            if not name.endswith(".py"):
+                name += ".py"
+            temp_path = DATA_DIR / f"_tmp_{name}"
+            temp_path.write_text(code, encoding="utf-8")
+            src_path = temp_path
+        elif Path(source).is_file():
+            src_path = Path(source).resolve()
+        else:
+            candidate = REGISTRY_DIR / (source if source.endswith(".py") else f"{source}.py")
+            if not candidate.is_file():
+                raise FileNotFoundError(f"ไม่พบปลั๊กอิน '{source}' ใน registry หรือ path")
+            src_path = candidate
+
+        return _install_single_file(src_path)
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+
+
+def uninstall_plugin(plugin_id: str) -> dict[str, Any]:
+    plugins = discover_plugins()
+    if plugin_id not in plugins:
+        raise FileNotFoundError(f"ไม่พบปลั๊กอินที่ติดตั้งไว้: {plugin_id}")
+    path: Path = plugins[plugin_id]["path"]
+    path.unlink()
+    return {"status": "uninstalled", "id": plugin_id}
+
+
+def _coerce_param(spec: dict[str, Any], value: Any) -> Any:
+    if value is None or value == "":
+        if spec.get("required"):
+            raise ValueError(f"กรุณาระบุพารามิเตอร์: {spec['name']}")
+        return spec.get("default")
+
+    ptype = spec.get("type", "str")
+    if ptype == "int":
+        return int(value)
+    if ptype == "float":
+        return float(value)
+    if ptype == "bool":
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in ("1", "true", "yes", "on")
+    if ptype == "list":
+        if isinstance(value, list):
+            return value
+        return [x.strip() for x in str(value).split(",") if x.strip()]
+    return str(value)
+
+
+def execute_plugin(plugin_id: str, raw_params: dict[str, Any] | None = None) -> dict[str, Any]:
+    plugins = discover_plugins()
+    if plugin_id not in plugins:
+        raise KeyError(f"ไม่พบปลั๊กอิน: {plugin_id}")
+    entry = plugins[plugin_id]
+    mod = entry.get("module")
+    if mod is None:
+        raise RuntimeError(entry.get("error", "Plugin failed to load"))
+
+    raw_params = dict(raw_params or {})
+    clean_params: dict[str, Any] = {}
+    for spec in entry["meta"].get("params", []):
+        pname = spec["name"]
+        clean_params[pname] = _coerce_param(spec, raw_params.get(pname))
+
+    # Preserve any extra options passed explicitly
+    for k, v in raw_params.items():
+        if k not in clean_params:
+            clean_params[k] = v
+
+    result = mod.run(clean_params)
+    if not isinstance(result, dict):
+        result = {"result": result}
+    result.setdefault("plugin", plugin_id)
+    result.setdefault("tool", entry["meta"]["name"])
+    result["timestamp"] = datetime.now(timezone.utc).isoformat()
+    return result
+
+
+def _resolve_template(value: Any, context: dict[str, Any]) -> Any:
+    """Resolve {{prev.key}} or {{vars.key}} placeholders inside Lego chain params."""
+    if not isinstance(value, str):
+        return value
+
+    def repl(match: re.Match[str]) -> str:
+        expr = match.group(1).strip()
+        cur: Any = context
+        for part in expr.split("."):
+            if "[" in part and part.endswith("]"):
+                key, idx_str = part[:-1].split("[", 1)
+                cur = cur.get(key) if isinstance(cur, dict) else getattr(cur, key, None)
+                if isinstance(cur, (list, tuple)):
+                    cur = cur[int(idx_str)]
+                else:
+                    return match.group(0)
+            else:
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    return match.group(0)
+        return str(cur)
+
+    return re.sub(r"\{\{([^}]+)\}\}", repl, value)
+
+
+def run_chain(steps: list[dict[str, Any]], shared_vars: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Execute multiple plugins sequentially like Lego blocks."""
+    results: list[dict[str, Any]] = []
+    prev: dict[str, Any] = {}
+    vars_dict = dict(shared_vars or {})
+
+    for idx, step in enumerate(steps, start=1):
+        plugin_id = step.get("plugin") or step.get("tool")
+        if not plugin_id:
+            raise ValueError(f"Step {idx}: missing 'plugin' id")
+        raw_params = step.get("params", {})
+        ctx = {"prev": prev, "vars": vars_dict}
+        resolved_params = {k: _resolve_template(v, ctx) for k, v in raw_params.items()}
+        res = execute_plugin(plugin_id, resolved_params)
+        results.append({"step": idx, "plugin": plugin_id, "params": resolved_params, "output": res})
+        prev = res
+    return results
+
+
+def list_recipes() -> list[dict[str, Any]]:
+    recipes: list[dict[str, Any]] = []
+    for path in sorted(RECIPES_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            recipes.append({"id": path.stem, **data})
+        except Exception:
+            continue
+    return recipes

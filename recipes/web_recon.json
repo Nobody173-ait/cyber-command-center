@@ -1,0 +1,24 @@
+{
+  "name": "Web Recon Lego Chain",
+  "description": "ต่อเลโก้ตรวจสอบ DNS -> TLS Certificate -> HTTP Headers สำหรับโดเมนเดียว",
+  "steps": [
+    {
+      "plugin": "dns",
+      "params": {
+        "target": "{{vars.target}}"
+      }
+    },
+    {
+      "plugin": "tls",
+      "params": {
+        "target": "{{prev.target}}"
+      }
+    },
+    {
+      "plugin": "headers",
+      "params": {
+        "target": "https://{{vars.target}}"
+      }
+    }
+  ]
+}
